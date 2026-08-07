@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
+from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -233,19 +234,42 @@ async def list_threads(
     value = {}
     filters = await handle_event(ctx, value)
 
-    # Build query with filters if provided
     stmt = select(ThreadORM).where(ThreadORM.user_id == user.identity)
-    if filters:
-        # Apply filters from authorization handler
-        # For now, we'll apply user_id filter which is already there
-        # Additional filters can be added here based on handler response
-        pass
+    auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
+    if auth_filter is not None:
+        stmt = stmt.where(auth_filter)
+
     result = await session.scalars(stmt)
     rows = result.all()
 
     # Use safe serialization
     user_threads = [_serialize_thread(t) for t in rows]
     return ThreadList(threads=user_threads, total=len(user_threads))
+
+
+async def _read_owned_thread(
+    session: AsyncSession,
+    user: User,
+    thread_id: str,
+    action: str,
+) -> ThreadORM:
+    """Dispatch ``threads.<action>`` and load the row, applying any handler filter.
+
+    404s when the row is absent or the filter excludes it, so a handler that
+    scopes by metadata cannot be bypassed by addressing a thread by id.
+    """
+    ctx = build_auth_context(user, "threads", action)
+    filters = await handle_event(ctx, {"thread_id": thread_id})
+
+    stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
+    auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
+    if auth_filter is not None:
+        stmt = stmt.where(auth_filter)
+
+    thread = await session.scalar(stmt)
+    if not thread:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    return thread
 
 
 @router.get("/threads/{thread_id}", response_model=Thread, responses={**NOT_FOUND})
@@ -256,20 +280,10 @@ async def get_thread(
 ) -> Thread:
     """Get a thread by its ID.
 
-    Returns 404 if the thread does not exist or does not belong to the
-    authenticated user.
+    Returns 404 if the thread does not exist, does not belong to the
+    authenticated user, or falls outside an auth handler's filter.
     """
-    # Authorization check
-    ctx = build_auth_context(user, "threads", "read")
-    value = {"thread_id": thread_id}
-    await handle_event(ctx, value)
-
-    stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
-    thread = await session.scalar(stmt)
-    if not thread:
-        raise HTTPException(404, f"Thread '{thread_id}' not found")
-
-    return _serialize_thread(thread)
+    return _serialize_thread(await _read_owned_thread(session, user, thread_id, "read"))
 
 
 @router.patch("/threads/{thread_id}", response_model=Thread, responses={**NOT_FOUND})
@@ -299,6 +313,10 @@ async def update_thread(
             request.metadata = {**(request.metadata or {}), **handler_meta}
 
     stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
+    auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
+    if auth_filter is not None:
+        stmt = stmt.where(auth_filter)
+
     thread = await session.scalar(stmt)
 
     if not thread:
@@ -820,15 +838,7 @@ async def delete_thread(
     thread are automatically cancelled before deletion. Checkpoint history
     stored in the graph backend is not affected.
     """
-    # Authorization check
-    ctx = build_auth_context(user, "threads", "delete")
-    value = {"thread_id": thread_id}
-    await handle_event(ctx, value)
-
-    stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
-    thread = await session.scalar(stmt)
-    if not thread:
-        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    thread = await _read_owned_thread(session, user, thread_id, "delete")
 
     active_runs_stmt = select(RunORM).where(
         RunORM.thread_id == thread_id,
@@ -870,15 +880,6 @@ async def search_threads(
     value = request.model_dump()
     filters = await handle_event(ctx, value)
 
-    # Merge handler filters with request metadata
-    # Note: ThreadSearchRequest doesn't have a filters field,
-    # so we merge authorization filters into metadata if needed
-    if filters and "metadata" in filters:
-        # If filters contain metadata, merge with request metadata
-        handler_meta = filters["metadata"]
-        if isinstance(handler_meta, dict):
-            request.metadata = {**(request.metadata or {}), **handler_meta}
-        # Other filter types can be handled here if needed
     stmt = select(ThreadORM).where(ThreadORM.user_id == user.identity)
 
     if request.status:
@@ -888,6 +889,10 @@ async def search_threads(
         # JSONB containment: type-correct, deep-nested, GIN-indexable. Mirrors
         # AssistantService.search_assistants for cross-endpoint consistency.
         stmt = stmt.where(ThreadORM.metadata_json.op("@>")(request.metadata))
+
+    auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
+    if auth_filter is not None:
+        stmt = stmt.where(auth_filter)
 
     offset = request.offset or 0
     limit = request.limit or 20
