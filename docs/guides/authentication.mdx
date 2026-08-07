@@ -158,6 +158,43 @@ The `ctx` parameter provides:
 | `dict` | Allow with filters (e.g., `{"metadata": {"team_id": "123"}}`) |
 | Modified `value` | Allow with modified request data |
 
+### Where filters apply
+
+A returned filter is compiled into a JSONB predicate over the resource's
+**metadata** and merged into the query. For threads and assistants it scopes
+every read and write path — list, search, and the by-id `GET`, `PATCH`, and
+`DELETE` routes. A resource excluded by the filter returns **404**, so a caller
+cannot reach it by addressing it directly by id.
+
+<Note>
+Filters match metadata fields only. A key that is a database column rather than
+a metadata field (for example `{"user_id": ...}`) compiles to a metadata lookup
+and will match nothing. Scope by a field you actually store in metadata.
+</Note>
+
+### Filter operators
+
+Both shapes below are equivalent — a top-level `metadata` envelope is unwrapped,
+so you can nest or flatten as you prefer:
+
+```python
+{"metadata": {"team_id": "t1"}}
+{"team_id": "t1"}
+```
+
+| Shape | Meaning |
+|-------|---------|
+| `{"team_id": "t1"}` | Equality |
+| `{"team_id": {"$eq": "t1"}}` | Equality, explicit |
+| `{"tags": {"$contains": "x"}}` | Array at `tags` contains `x` |
+| `{"tags": {"$contains": ["x", "y"]}}` | Array contains every item |
+| `{"$or": [f1, f2]}` | Any branch matches (2+ branches) |
+| `{"$and": [f1, f2]}` | All branches match |
+
+Multiple top-level keys are combined with `AND`. An unsupported operator or a
+filter nested more than two levels deep raises a 500 rather than silently
+matching the wrong rows.
+
 ## Accessing user data in your graph
 
 When auth is enabled, Aegra automatically injects the authenticated user's data into
