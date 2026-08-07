@@ -33,7 +33,10 @@ from langgraph_sdk.auth.types import (
     AuthContext,
     HandlerResult,
     ThreadsCreate,
+    ThreadsDelete,
+    ThreadsRead,
     ThreadsSearch,
+    ThreadsUpdate,
 )
 
 auth = Auth()
@@ -148,6 +151,39 @@ async def filter_threads_by_team(ctx: AuthContext, value: ThreadsSearch) -> Hand
     except (KeyError, AttributeError):
         pass
     return {"user_id": ctx.user.identity}
+
+
+def _team_filter(ctx: AuthContext) -> HandlerResult:
+    """Scope to the caller's team, or allow when the token carries no team."""
+    try:
+        team_id = ctx.user["team_id"] if "team_id" in ctx.user else getattr(ctx.user, "team_id", None)
+    except (KeyError, AttributeError):
+        return True
+    if team_id:
+        return {"metadata": {"team_id": team_id}}
+    return True
+
+
+@auth.on.threads.read
+async def filter_thread_reads_by_team(ctx: AuthContext, value: ThreadsRead) -> HandlerResult:
+    """Scope by-id thread reads to the caller's team.
+
+    The filter reaches GET/PATCH /threads/{id}, so a teammate-less thread 404s
+    rather than being readable by id under a shared identity.
+    """
+    return _team_filter(ctx)
+
+
+@auth.on.threads.update
+async def filter_thread_updates_by_team(ctx: AuthContext, value: ThreadsUpdate) -> HandlerResult:
+    """Scope by-id thread updates to the caller's team."""
+    return _team_filter(ctx)
+
+
+@auth.on.threads.delete
+async def filter_thread_deletes_by_team(ctx: AuthContext, value: ThreadsDelete) -> HandlerResult:
+    """Scope by-id thread deletes to the caller's team."""
+    return _team_filter(ctx)
 
 
 @auth.on.assistants.delete
